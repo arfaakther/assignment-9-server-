@@ -1,50 +1,60 @@
-import express from 'express';
-import cors from 'cors';
-import { MongoClient } from 'mongodb';
-import 'dotenv/config';
+
+import express from "express";
+import cors from "cors";
+import { MongoClient, ObjectId } from "mongodb";
+import "dotenv/config";
 
 const app = express();
 const port = process.env.PORT || 5000;
 
-// middleware
+// Middleware
 app.use(express.json());
 app.use(cors());
 
+// MongoDB connection
 const client = new MongoClient(process.env.MONGODB_URI);
-export async function connectToMongoDB() {
-    try {
-        await client.connect();
-        console.log("You successfully connected to MongoDB!");
-        return client;
-    } catch (err) {
-        console.dir(err);
-    }
-}
-const connectedClient = await connectToMongoDB();
-const database = connectedClient.db("gearloop");
+
+await client.connect();
+
+console.log("You successfully connected to MongoDB!");
+
+const database = client.db("gearloop");
 const users = database.collection("user");
 const equipments = database.collection("equipments");
 
-app.get('/', (req, res) => {
-  res.send('Hello GEARLOOP!');
+// Home
+app.get("/", (req, res) => {
+  res.send("Hello GEARLOOP!");
 });
 
-app.get('/users', async (req, res) => {
-    const cursor = users.find({});
-    const result = await cursor.toArray();
+// Get all users
+app.get("/users", async (req, res) => {
+  try {
+    const result = await users.find({}).toArray();
     res.send(result);
-})
+  } catch (error) {
+    res.status(500).send({ message: "Failed to fetch users." });
+  }
+});
 
-// equipments
-app.post('/equipments', async (req, res) => {
-    const equipment = req.body;
+// Add new equipment
+app.post("/equipments", async (req, res) => {
+  try {
+    const equipment = {
+      ...req.body,
+      status: "pending",
+      createdAt: new Date(),
+    };
+
     const result = await equipments.insertOne(equipment);
-    res.send(result);
-})
 
-app.get("/equipments", async (req, res) => {
-  const result = await equipments.find().toArray();
-  res.send(result);
+    res.send({
+      message: "Equipment submitted successfully. Waiting for admin approval.",
+      insertedId: result.insertedId,
+    });
+  } catch (error) {
+    res.status(500).send({ message: "Failed to add equipment." });
+  }
 });
 
 // Get approved equipment with search, filters and sorting
@@ -64,7 +74,7 @@ app.get("/equipments", async (req, res) => {
       status: "approved",
     };
 
-    // Search by equipment name or location
+    // Search by name or location
     if (search) {
       query.$or = [
         { name: { $regex: search, $options: "i" } },
@@ -82,7 +92,7 @@ app.get("/equipments", async (req, res) => {
       query.rentalType = rentalType;
     }
 
-    // Price range filter
+    // Price filter
     if (minPrice || maxPrice) {
       query.rentalPrice = {};
 
@@ -109,24 +119,139 @@ app.get("/equipments", async (req, res) => {
       sortOption = { rentalPrice: 1 };
     } else if (sort === "price-high") {
       sortOption = { rentalPrice: -1 };
-    } else if (sort === "recent") {
-      sortOption = { createdAt: -1 };
     }
 
     const result = await equipments
       .find(query)
       .sort(sortOption)
+      .limit(req.query.limit ? Number(req.query.limit) : 0)
       .toArray();
 
     res.send(result);
   } catch (error) {
+    res.status(500).send({ message: "Failed to fetch equipment." });
+  }
+});
+
+// ===============================
+// ADMIN EQUIPMENT ROUTES
+// ===============================
+
+// Get all equipment for admin
+app.get("/admin/equipments", async (req, res) => {
+  try {
+    const result = await equipments
+      .find({})
+      .sort({ createdAt: -1 })
+      .toArray();
+
+    res.send(result);
+  } catch (error) {
+    res.status(500).send({ message: "Failed to fetch equipment." });
+  }
+});
+
+// Update equipment or approve/reject it
+app.patch("/admin/equipments/:id", async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).send({ message: "Invalid equipment ID." });
+    }
+
+    const {
+      name,
+      category,
+      rentalPrice,
+      rentalType,
+      availableQuantity,
+      status,
+    } = req.body;
+
+    const updates = {};
+
+    // Update equipment details
+    if (name !== undefined) updates.name = name;
+    if (category !== undefined) updates.category = category;
+    if (rentalPrice !== undefined) {
+      updates.rentalPrice = Number(rentalPrice);
+    }
+    if (rentalType !== undefined) updates.rentalType = rentalType;
+    if (availableQuantity !== undefined) {
+      updates.availableQuantity = Number(availableQuantity);
+    }
+
+    // Approve or reject equipment
+    if (status !== undefined) {
+      if (!["pending", "approved", "rejected"].includes(status)) {
+        return res.status(400).send({
+          message: "Invalid equipment status.",
+        });
+      }
+
+      updates.status = status;
+    }
+
+    if (Object.keys(updates).length === 0) {
+      return res.status(400).send({
+        message: "No changes provided.",
+      });
+    }
+
+    const result = await equipments.updateOne(
+      { _id: new ObjectId(id) },
+      { $set: updates }
+    );
+
+    if (result.matchedCount === 0) {
+      return res.status(404).send({
+        message: "Equipment not found.",
+      });
+    }
+
+    res.send({
+      message: "Equipment updated successfully.",
+    });
+  } catch (error) {
     res.status(500).send({
-      message: "Failed to fetch equipment.",
+      message: "Failed to update equipment.",
     });
   }
 });
 
+// Delete equipment
+app.delete("/admin/equipments/:id", async (req, res) => {
+  try {
+    const { id } = req.params;
 
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).send({
+        message: "Invalid equipment ID.",
+      });
+    }
+
+    const result = await equipments.deleteOne({
+      _id: new ObjectId(id),
+    });
+
+    if (result.deletedCount === 0) {
+      return res.status(404).send({
+        message: "Equipment not found.",
+      });
+    }
+
+    res.send({
+      message: "Equipment deleted successfully.",
+    });
+  } catch (error) {
+    res.status(500).send({
+      message: "Failed to delete equipment.",
+    });
+  }
+});
+
+// Start server
 app.listen(port, () => {
-  console.log(`Example app listening on port ${port}`);
+  console.log(`GEARLOOP server listening on port ${port}`);
 });
