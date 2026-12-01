@@ -21,7 +21,59 @@ console.log("You successfully connected to MongoDB!");
 const database = client.db("gearloop");
 const users = database.collection("user");
 const equipments = database.collection("equipments");
+const favorites = database.collection("favorites");
+const bookings = database.collection("bookings");
 
+
+await favorites.createIndex(
+  { userId: 1, equipmentId: 1 },
+  { unique: true }
+);
+
+await bookings.createIndex({
+  userId: 1,
+  createdAt: -1,
+});
+
+await bookings.createIndex({
+  equipmentId: 1,
+  startDate: 1,
+  endDate: 1,
+  status: 1,
+});
+
+// Verify requests coming from our Next.js server
+const verifyInternalRequest = (req, res, next) => {
+  const secret = req.headers["x-internal-secret"];
+  const userId = req.headers["x-user-id"];
+
+  if (
+    !process.env.INTERNAL_API_SECRET ||
+    secret !== process.env.INTERNAL_API_SECRET
+  ) {
+    return res.status(401).send({
+      message: "Unauthorized request.",
+    });
+  }
+
+  if (!userId) {
+    return res.status(401).send({
+      message: "User authentication required.",
+    });
+  }
+
+  req.user = {
+    id: userId,
+    email: req.headers["x-user-email"] || "",
+    name: req.headers["x-user-name"] || "",
+  };
+
+  next();
+};
+console.log(
+  "Express secret exists:",
+  !!process.env.INTERNAL_API_SECRET
+);
 // Home
 app.get("/", (req, res) => {
   res.send("Hello GEARLOOP!");
@@ -162,6 +214,412 @@ app.get("/equipments/:id", async (req, res) => {
     });
   }
 });
+
+
+// ===============================
+// FAVORITES ROUTES
+// ===============================
+
+// Add equipment to favorites
+app.post("/favorites", async (req, res) => {
+  try {
+    const { userId, equipmentId } = req.body;
+
+    if (!userId || !equipmentId) {
+      return res.status(400).send({
+        message: "User ID and equipment ID are required.",
+      });
+    }
+
+    if (!ObjectId.isValid(equipmentId)) {
+      return res.status(400).send({
+        message: "Invalid equipment ID.",
+      });
+    }
+
+    // Check whether equipment exists and is approved
+    const equipment = await equipments.findOne({
+      _id: new ObjectId(equipmentId),
+      status: "approved",
+    });
+
+    if (!equipment) {
+      return res.status(404).send({
+        message: "Equipment not found.",
+      });
+    }
+
+    // Check whether it is already a favorite
+    const existingFavorite = await favorites.findOne({
+      userId,
+      equipmentId,
+    });
+
+    if (existingFavorite) {
+      return res.status(409).send({
+        message: "This equipment is already in your favorites.",
+      });
+    }
+
+    const result = await favorites.insertOne({
+      userId,
+      equipmentId,
+      createdAt: new Date(),
+    });
+
+    res.status(201).send({
+      message: "Added to favorites successfully.",
+      insertedId: result.insertedId,
+    });
+  } catch (error) {
+    if (error.code === 11000) {
+      return res.status(409).send({
+        message: "This equipment is already in your favorites.",
+      });
+    }
+
+    res.status(500).send({
+      message: "Failed to add favorite.",
+    });
+  }
+});
+
+// Get a user's favorite equipment
+app.get("/favorites/:userId", async (req, res) => {
+  try {
+    const { userId } = req.params;
+
+    const userFavorites = await favorites
+      .find({ userId })
+      .sort({ createdAt: -1 })
+      .toArray();
+
+    const equipmentIds = userFavorites.map(
+      (item) => new ObjectId(item.equipmentId)
+    );
+
+    const favoriteEquipment = await equipments
+      .find({
+        _id: { $in: equipmentIds },
+        status: "approved",
+      })
+      .toArray();
+
+    // Include favorite document ID for removing favorites
+    const result = favoriteEquipment.map((equipment) => {
+      const favorite = userFavorites.find(
+        (item) => item.equipmentId === equipment._id.toString()
+      );
+
+      return {
+        ...equipment,
+        favoriteId: favorite?._id.toString(),
+      };
+    });
+
+    res.send(result);
+  } catch (error) {
+    res.status(500).send({
+      message: "Failed to fetch favorites.",
+    });
+  }
+});
+
+// Remove equipment from favorites
+app.delete("/favorites/:id", async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { userId } = req.body;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).send({
+        message: "Invalid favorite ID.",
+      });
+    }
+
+    if (!userId) {
+      return res.status(400).send({
+        message: "User ID is required.",
+      });
+    }
+
+    const result = await favorites.deleteOne({
+      _id: new ObjectId(id),
+      userId,
+    });
+
+    if (result.deletedCount === 0) {
+      return res.status(404).send({
+        message: "Favorite not found.",
+      });
+    }
+
+    res.send({
+      message: "Removed from favorites successfully.",
+    });
+  } catch (error) {
+    res.status(500).send({
+      message: "Failed to remove favorite.",
+    });
+  }
+});
+
+
+
+// ===============================
+// BOOKING ROUTES
+// ===============================
+
+// Create a booking
+app.post("/bookings", verifyInternalRequest, async (req, res) => {
+  const mongoSession = client.startSession();
+
+  try {
+    const {
+      equipmentId,
+      startDate,
+      endDate,
+      quantity,
+      contactNumber,
+      deliveryAddress,
+      notes,
+    } = req.body;
+
+    // Validate required information
+    if (
+      !equipmentId ||
+      !startDate ||
+      !endDate ||
+      !contactNumber?.trim() ||
+      !deliveryAddress?.trim()
+    ) {
+      return res.status(400).send({
+        message: "Please provide all required booking information.",
+      });
+    }
+
+    if (!ObjectId.isValid(equipmentId)) {
+      return res.status(400).send({
+        message: "Invalid equipment ID.",
+      });
+    }
+
+    // Validate date format
+    const datePattern = /^\d{4}-\d{2}-\d{2}$/;
+
+    if (
+      !datePattern.test(startDate) ||
+      !datePattern.test(endDate)
+    ) {
+      return res.status(400).send({
+        message: "Invalid rental dates.",
+      });
+    }
+
+    const start = new Date(`${startDate}T00:00:00.000Z`);
+    const end = new Date(`${endDate}T00:00:00.000Z`);
+
+    if (
+      Number.isNaN(start.getTime()) ||
+      Number.isNaN(end.getTime()) ||
+      startDate !== start.toISOString().slice(0, 10) ||
+      endDate !== end.toISOString().slice(0, 10) ||
+      end < start
+    ) {
+      return res.status(400).send({
+        message: "Please select valid rental dates.",
+      });
+    }
+
+    const today = new Date().toISOString().slice(0, 10);
+
+    if (startDate < today) {
+      return res.status(400).send({
+        message: "Start date cannot be in the past.",
+      });
+    }
+
+    const requestedQuantity = Number(quantity);
+
+    if (
+      !Number.isInteger(requestedQuantity) ||
+      requestedQuantity < 1
+    ) {
+      return res.status(400).send({
+        message: "Please enter a valid quantity.",
+      });
+    }
+
+    let createdBooking;
+
+    // The transaction keeps the availability check and insert together.
+    await mongoSession.withTransaction(async () => {
+      const equipment = await equipments.findOne(
+        {
+          _id: new ObjectId(equipmentId),
+          status: "approved",
+        },
+        { session: mongoSession }
+      );
+
+      if (!equipment) {
+        const error = new Error("Equipment not found.");
+        error.statusCode = 404;
+        throw error;
+      }
+
+      const availableQuantity = Number(equipment.availableQuantity);
+
+      if (
+        !Number.isInteger(availableQuantity) ||
+        availableQuantity < 1
+      ) {
+        const error = new Error("This equipment is unavailable.");
+        error.statusCode = 400;
+        throw error;
+      }
+
+      if (requestedQuantity > availableQuantity) {
+        const error = new Error(
+          "Requested quantity is greater than the available quantity."
+        );
+        error.statusCode = 400;
+        throw error;
+      }
+
+      // Lock the equipment document so simultaneous booking
+// transactions cannot both use the same availability snapshot.
+await equipments.updateOne(
+  { _id: new ObjectId(equipmentId) },
+  { $inc: { bookingVersion: 1 } },
+  { session: mongoSession }
+);
+
+      // Find bookings that overlap with the requested dates.
+      // Pending and confirmed bookings reserve equipment.
+      const overlappingBookings = await bookings
+        .find(
+          {
+            equipmentId,
+            status: { $in: ["pending", "confirmed"] },
+            startDate: { $lte: endDate },
+            endDate: { $gte: startDate },
+          },
+          { session: mongoSession }
+        )
+        .toArray();
+
+      const alreadyBooked = overlappingBookings.reduce(
+        (total, booking) => total + Number(booking.quantity || 0),
+        0
+      );
+
+      const remainingQuantity = availableQuantity - alreadyBooked;
+
+      if (requestedQuantity > remainingQuantity) {
+        const error = new Error(
+          `Only ${Math.max(0, remainingQuantity)} unit(s) are available for these dates.`
+        );
+        error.statusCode = 409;
+        throw error;
+      }
+
+      // Calculate the price on the server.
+      const rentalDays =
+        Math.floor((end.getTime() - start.getTime()) / 86400000) + 1;
+
+      const rentalType = String(equipment.rentalType || "day").toLowerCase();
+
+      let rentalUnits = rentalDays;
+
+      if (rentalType.includes("week")) {
+        rentalUnits = Math.ceil(rentalDays / 7);
+      } else if (rentalType.includes("month")) {
+        rentalUnits = Math.ceil(rentalDays / 30);
+      }
+
+      const totalPrice =
+        Number(equipment.rentalPrice) *
+        rentalUnits *
+        requestedQuantity;
+
+      if (!Number.isFinite(totalPrice) || totalPrice <= 0) {
+        const error = new Error("Invalid equipment rental price.");
+        error.statusCode = 400;
+        throw error;
+      }
+
+      const booking = {
+        userId: req.user.id,
+        userName: req.user.name,
+        userEmail: req.user.email,
+
+        equipmentId,
+        equipmentName: equipment.name,
+        equipmentImage: equipment.image || "",
+        ownerId: equipment.ownerId || equipment.userId || "",
+
+        startDate,
+        endDate,
+        rentalDays,
+        rentalUnits,
+        rentalType,
+
+        quantity: requestedQuantity,
+        rentalPrice: Number(equipment.rentalPrice),
+        totalPrice,
+
+        contactNumber: contactNumber.trim(),
+        deliveryAddress: deliveryAddress.trim(),
+        notes: String(notes || "").trim(),
+
+        status: "pending",
+        createdAt: new Date(),
+      };
+
+      const result = await bookings.insertOne(booking, {
+        session: mongoSession,
+      });
+
+      createdBooking = {
+        ...booking,
+        _id: result.insertedId,
+      };
+    });
+
+    res.status(201).send({
+      message: "Booking created successfully.",
+      booking: createdBooking,
+    });
+  } catch (error) {
+    console.error("Create booking error:", error);
+
+    res.status(error.statusCode || 500).send({
+      message: error.message || "Failed to create booking.",
+    });
+  } finally {
+    await mongoSession.endSession();
+  }
+});
+
+// Get the logged-in customer's bookings
+app.get("/bookings/my-bookings", verifyInternalRequest, async (req, res) => {
+  try {
+    const result = await bookings
+      .find({ userId: req.user.id })
+      .sort({ createdAt: -1 })
+      .toArray();
+
+    res.send(result);
+  } catch (error) {
+    console.error("Fetch bookings error:", error);
+
+    res.status(500).send({
+      message: "Failed to fetch bookings.",
+    });
+  }
+});
+
 
 
 // ===============================
