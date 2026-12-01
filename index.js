@@ -133,6 +133,37 @@ app.get("/equipments", async (req, res) => {
   }
 });
 
+// equipment details
+app.get("/equipments/:id", async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).send({
+        message: "Invalid equipment ID.",
+      });
+    }
+
+    const equipment = await equipments.findOne({
+      _id: new ObjectId(id),
+      status: "approved",
+    });
+
+    if (!equipment) {
+      return res.status(404).send({
+        message: "Equipment not found.",
+      });
+    }
+
+    res.send(equipment);
+  } catch (error) {
+    res.status(500).send({
+      message: "Failed to fetch equipment.",
+    });
+  }
+});
+
+
 // ===============================
 // ADMIN EQUIPMENT ROUTES
 // ===============================
