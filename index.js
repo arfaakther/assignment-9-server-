@@ -70,10 +70,7 @@ const verifyInternalRequest = (req, res, next) => {
 
   next();
 };
-console.log(
-  "Express secret exists:",
-  !!process.env.INTERNAL_API_SECRET
-);
+
 // Home
 app.get("/", (req, res) => {
   res.send("Hello GEARLOOP!");
@@ -90,24 +87,36 @@ app.get("/users", async (req, res) => {
 });
 
 // Add new equipment
-app.post("/equipments", async (req, res) => {
+
+app.post("/equipments", verifyInternalRequest, async (req, res) => {
   try {
     const equipment = {
       ...req.body,
+
+      // Automatically save the logged-in owner
+      ownerId: req.user.id,
+      ownerName: req.user.name,
+
+      // Default equipment status
       status: "pending",
       createdAt: new Date(),
     };
 
     const result = await equipments.insertOne(equipment);
 
-    res.send({
+    res.status(201).send({
       message: "Equipment submitted successfully. Waiting for admin approval.",
       insertedId: result.insertedId,
     });
   } catch (error) {
-    res.status(500).send({ message: "Failed to add equipment." });
+    console.error("Add equipment error:", error);
+
+    res.status(500).send({
+      message: "Failed to add equipment.",
+    });
   }
 });
+
 
 // Get approved equipment with search, filters and sorting
 app.get("/equipments", async (req, res) => {
@@ -555,9 +564,10 @@ await equipments.updateOne(
         userEmail: req.user.email,
 
         equipmentId,
-        equipmentName: equipment.name,
-        equipmentImage: equipment.image || "",
-        ownerId: equipment.ownerId || equipment.userId || "",
+equipmentName: equipment.name,
+equipmentImage: equipment.image || "",
+ownerId: equipment.ownerId,
+ownerName: equipment.ownerName,
 
         startDate,
         endDate,
@@ -620,6 +630,113 @@ app.get("/bookings/my-bookings", verifyInternalRequest, async (req, res) => {
   }
 });
 
+
+// ===============================
+// OWNER RENTAL ROUTES
+// ===============================
+
+// Get bookings for the logged-in equipment owner
+app.get("/owner/rentals", verifyInternalRequest, async (req, res) => {
+  try {
+    const result = await bookings
+      .find({ ownerId: req.user.id })
+      .sort({ createdAt: -1 })
+      .toArray();
+
+    const rentals = result.map((booking) => ({
+      ...booking,
+      customer: {
+        name: booking.userName || "Unknown customer",
+        email: booking.userEmail || "",
+      },
+      equipment: {
+        name: booking.equipmentName || "Equipment",
+        image: booking.equipmentImage || "",
+      },
+      totalAmount: booking.totalPrice || 0,
+      paymentStatus: booking.paymentStatus || "Unpaid",
+      bookingStatus: booking.status || "pending",
+    }));
+
+    res.send({ rentals });
+  } catch (error) {
+    console.error("Fetch owner rentals error:", error);
+
+    res.status(500).send({
+      message: "Failed to fetch rental requests.",
+    });
+  }
+});
+
+// Owner confirms or rejects a booking
+app.patch("/owner/rentals/:id", verifyInternalRequest, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { status } = req.body;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).send({
+        message: "Invalid booking ID.",
+      });
+    }
+
+    if (!["confirmed", "rejected"].includes(status)) {
+      return res.status(400).send({
+        message: "Status must be confirmed or rejected.",
+      });
+    }
+
+    const result = await bookings.updateOne(
+      {
+        _id: new ObjectId(id),
+        ownerId: req.user.id,
+        status: "pending",
+      },
+      {
+        $set: {
+          status,
+          updatedAt: new Date(),
+        },
+      }
+    );
+
+    if (result.matchedCount === 0) {
+      return res.status(404).send({
+        message: "Pending booking not found or you are not allowed to update it.",
+      });
+    }
+
+    res.send({
+      message: `Booking ${status} successfully.`,
+    });
+  } catch (error) {
+    console.error("Update booking status error:", error);
+
+    res.status(500).send({
+      message: "Failed to update booking status.",
+    });
+  }
+});
+
+
+app.get("/owner/equipment", verifyInternalRequest, async (req, res) => {
+  try {
+    const result = await equipments
+      .find({ ownerId: req.user.id })
+      .sort({ createdAt: -1 })
+      .toArray();
+
+    res.status(200).send({
+      equipment: result,
+    });
+  } catch (error) {
+    console.error("Fetch owner equipment error:", error);
+
+    res.status(500).send({
+      message: "Failed to fetch equipment.",
+    });
+  }
+});
 
 
 // ===============================
