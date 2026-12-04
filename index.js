@@ -1,5 +1,5 @@
-
 import express from "express";
+import Stripe from "stripe";
 import cors from "cors";
 import { MongoClient, ObjectId } from "mongodb";
 import "dotenv/config";
@@ -8,8 +8,8 @@ const app = express();
 const port = process.env.PORT || 5000;
 
 // Middleware
-app.use(express.json());
 app.use(cors());
+app.use(express.json());
 
 // MongoDB connection
 const client = new MongoClient(process.env.MONGODB_URI);
@@ -23,8 +23,12 @@ const users = database.collection("user");
 const equipments = database.collection("equipments");
 const favorites = database.collection("favorites");
 const bookings = database.collection("bookings");
+const payments = database.collection("payments");
 
+// Stripe
+const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
 
+// Database indexes
 await favorites.createIndex(
   { userId: 1, equipmentId: 1 },
   { unique: true }
@@ -87,17 +91,14 @@ app.get("/users", async (req, res) => {
 });
 
 // Add new equipment
-
 app.post("/equipments", verifyInternalRequest, async (req, res) => {
   try {
     const equipment = {
       ...req.body,
 
-      // Automatically save the logged-in owner
       ownerId: req.user.id,
       ownerName: req.user.name,
 
-      // Default equipment status
       status: "pending",
       createdAt: new Date(),
     };
@@ -116,7 +117,6 @@ app.post("/equipments", verifyInternalRequest, async (req, res) => {
     });
   }
 });
-
 
 // Get approved equipment with search, filters and sorting
 app.get("/equipments", async (req, res) => {
@@ -194,7 +194,7 @@ app.get("/equipments", async (req, res) => {
   }
 });
 
-// equipment details
+// Equipment details
 app.get("/equipments/:id", async (req, res) => {
   try {
     const { id } = req.params;
@@ -223,7 +223,6 @@ app.get("/equipments/:id", async (req, res) => {
     });
   }
 });
-
 
 // ===============================
 // FAVORITES ROUTES
@@ -373,8 +372,6 @@ app.delete("/favorites/:id", async (req, res) => {
   }
 });
 
-
-
 // ===============================
 // BOOKING ROUTES
 // ===============================
@@ -382,6 +379,7 @@ app.delete("/favorites/:id", async (req, res) => {
 // Create a booking
 app.post("/bookings", verifyInternalRequest, async (req, res) => {
   const mongoSession = client.startSession();
+  let createdBooking = null;
 
   try {
     const {
@@ -394,7 +392,6 @@ app.post("/bookings", verifyInternalRequest, async (req, res) => {
       notes,
     } = req.body;
 
-    // Validate required information
     if (
       !equipmentId ||
       !startDate ||
@@ -413,13 +410,9 @@ app.post("/bookings", verifyInternalRequest, async (req, res) => {
       });
     }
 
-    // Validate date format
     const datePattern = /^\d{4}-\d{2}-\d{2}$/;
 
-    if (
-      !datePattern.test(startDate) ||
-      !datePattern.test(endDate)
-    ) {
+    if (!datePattern.test(startDate) || !datePattern.test(endDate)) {
       return res.status(400).send({
         message: "Invalid rental dates.",
       });
@@ -450,18 +443,13 @@ app.post("/bookings", verifyInternalRequest, async (req, res) => {
 
     const requestedQuantity = Number(quantity);
 
-    if (
-      !Number.isInteger(requestedQuantity) ||
-      requestedQuantity < 1
-    ) {
+    if (!Number.isInteger(requestedQuantity) || requestedQuantity < 1) {
       return res.status(400).send({
         message: "Please enter a valid quantity.",
       });
     }
 
-    let createdBooking;
-
-    // The transaction keeps the availability check and insert together.
+    // Create the pending booking and check availability.
     await mongoSession.withTransaction(async () => {
       const equipment = await equipments.findOne(
         {
@@ -496,16 +484,13 @@ app.post("/bookings", verifyInternalRequest, async (req, res) => {
         throw error;
       }
 
-      // Lock the equipment document so simultaneous booking
-// transactions cannot both use the same availability snapshot.
-await equipments.updateOne(
-  { _id: new ObjectId(equipmentId) },
-  { $inc: { bookingVersion: 1 } },
-  { session: mongoSession }
-);
+      // Prevent simultaneous transactions using the same availability.
+      await equipments.updateOne(
+        { _id: new ObjectId(equipmentId) },
+        { $inc: { bookingVersion: 1 } },
+        { session: mongoSession }
+      );
 
-      // Find bookings that overlap with the requested dates.
-      // Pending and confirmed bookings reserve equipment.
       const overlappingBookings = await bookings
         .find(
           {
@@ -533,11 +518,13 @@ await equipments.updateOne(
         throw error;
       }
 
-      // Calculate the price on the server.
+      // Calculate price on the server.
       const rentalDays =
         Math.floor((end.getTime() - start.getTime()) / 86400000) + 1;
 
-      const rentalType = String(equipment.rentalType || "day").toLowerCase();
+      const rentalType = String(
+        equipment.rentalType || "day"
+      ).toLowerCase();
 
       let rentalUnits = rentalDays;
 
@@ -564,10 +551,10 @@ await equipments.updateOne(
         userEmail: req.user.email,
 
         equipmentId,
-equipmentName: equipment.name,
-equipmentImage: equipment.image || "",
-ownerId: equipment.ownerId,
-ownerName: equipment.ownerName,
+        equipmentName: equipment.name,
+        equipmentImage: equipment.image || "",
+        ownerId: equipment.ownerId,
+        ownerName: equipment.ownerName,
 
         startDate,
         endDate,
@@ -584,6 +571,7 @@ ownerName: equipment.ownerName,
         notes: String(notes || "").trim(),
 
         status: "pending",
+        paymentStatus: "pending",
         createdAt: new Date(),
       };
 
@@ -597,20 +585,192 @@ ownerName: equipment.ownerName,
       };
     });
 
-    res.status(201).send({
-      message: "Booking created successfully.",
-      booking: createdBooking,
+    // Create Stripe Checkout after the booking is saved.
+    const checkoutSession = await stripe.checkout.sessions.create({
+      mode: "payment",
+
+      allowed_payment_method_types: ["card"],
+
+      customer_email: req.user.email,
+
+      line_items: [
+        {
+          price_data: {
+            currency: "bdt",
+            product_data: {
+              name: createdBooking.equipmentName,
+              description: `${createdBooking.rentalDays} rental day(s), ${createdBooking.quantity} unit(s)`,
+            },
+            // BDT is represented in paisa (100 paisa = 1 taka).
+            unit_amount: Math.round(createdBooking.totalPrice * 100),
+          },
+          quantity: 1,
+        },
+      ],
+
+      metadata: {
+        bookingId: createdBooking._id.toString(),
+        userId: req.user.id,
+        equipmentId: equipmentId,
+      },
+
+      payment_intent_data: {
+        metadata: {
+          bookingId: createdBooking._id.toString(),
+        },
+      },
+
+      success_url:
+        `${process.env.CLIENT_URL}/payment/success?session_id={CHECKOUT_SESSION_ID}`,
+
+      cancel_url:
+        `${process.env.CLIENT_URL}/payment/cancel?bookingId=${createdBooking._id}`,
     });
+
+    if (!checkoutSession.url) {
+      throw new Error("Stripe did not return a checkout URL.");
+    }
+
+    // Save Stripe session ID in the booking.
+    await bookings.updateOne(
+      { _id: createdBooking._id },
+      {
+        $set: {
+          stripeSessionId: checkoutSession.id,
+        },
+      }
+    );
+
+    return res.status(201).send({
+      message: "Booking created. Please complete your payment.",
+      booking: createdBooking,
+      checkoutUrl: checkoutSession.url,
+    });
+
   } catch (error) {
     console.error("Create booking error:", error);
 
-    res.status(error.statusCode || 500).send({
+    // If Checkout creation fails, don't leave a booking reserving stock.
+    if (createdBooking?._id) {
+      await bookings.updateOne(
+        { _id: createdBooking._id },
+        {
+          $set: {
+            status: "payment_failed",
+            paymentStatus: "failed",
+          },
+        }
+      ).catch((updateError) => {
+        console.error("Booking cleanup error:", updateError);
+      });
+    }
+
+    return res.status(error.statusCode || 500).send({
       message: error.message || "Failed to create booking.",
     });
+
   } finally {
     await mongoSession.endSession();
   }
 });
+
+// Verify payment directly with Stripe (no webhook required)
+app.get(
+  "/bookings/verify-payment",
+  verifyInternalRequest,
+  async (req, res) => {
+    try {
+      const { session_id } = req.query;
+
+      if (!session_id) {
+        return res.status(400).send({
+          message: "Payment session ID is required.",
+        });
+      }
+
+      // Retrieve the Checkout Session directly from Stripe.
+      const checkoutSession = await stripe.checkout.sessions.retrieve(
+        String(session_id)
+      );
+
+      // Make sure the payment is complete and belongs to this user.
+      if (
+        checkoutSession.payment_status !== "paid" ||
+        checkoutSession.metadata?.userId !== req.user.id
+      ) {
+        return res.status(400).send({
+          message: "Payment is not successful.",
+        });
+      }
+
+      const bookingId = checkoutSession.metadata?.bookingId;
+
+      if (!bookingId || !ObjectId.isValid(bookingId)) {
+        return res.status(400).send({
+          message: "Invalid booking ID.",
+        });
+      }
+
+      // Confirm this Checkout Session belongs to this booking.
+      const booking = await bookings.findOne({
+        _id: new ObjectId(bookingId),
+        userId: req.user.id,
+        stripeSessionId: checkoutSession.id,
+      });
+
+      if (!booking) {
+        return res.status(404).send({
+          message: "Booking not found.",
+        });
+      }
+
+      // Update booking only after Stripe confirms payment.
+      await bookings.updateOne(
+        { _id: booking._id, userId: req.user.id },
+        {
+          $set: {
+            paymentStatus: "paid",
+            status: "confirmed",
+            paidAt: new Date(),
+          },
+        }
+      );
+
+      // Save the payment record. Upsert avoids duplicate records.
+      await payments.updateOne(
+        { stripeSessionId: checkoutSession.id },
+        {
+          $set: {
+            bookingId,
+            userId: req.user.id,
+            stripeSessionId: checkoutSession.id,
+            paymentIntentId:
+              typeof checkoutSession.payment_intent === "string"
+                ? checkoutSession.payment_intent
+                : checkoutSession.payment_intent?.id || null,
+            amount: (checkoutSession.amount_total || 0) / 100,
+            currency: checkoutSession.currency,
+            paymentStatus: "paid",
+            paidAt: new Date(),
+          },
+        },
+        { upsert: true }
+      );
+
+      return res.send({
+        message: "Payment verified successfully.",
+        paymentStatus: "paid",
+        bookingId,
+      });
+    } catch (error) {
+      console.error("Payment verification error:", error);
+
+      return res.status(500).send({
+        message: "Failed to verify payment.",
+      });
+    }
+  }
+);
 
 // Get the logged-in customer's bookings
 app.get("/bookings/my-bookings", verifyInternalRequest, async (req, res) => {
@@ -629,7 +789,6 @@ app.get("/bookings/my-bookings", verifyInternalRequest, async (req, res) => {
     });
   }
 });
-
 
 // ===============================
 // OWNER RENTAL ROUTES
@@ -718,7 +877,7 @@ app.patch("/owner/rentals/:id", verifyInternalRequest, async (req, res) => {
   }
 });
 
-
+// Get owner's equipment
 app.get("/owner/equipment", verifyInternalRequest, async (req, res) => {
   try {
     const result = await equipments
@@ -737,7 +896,6 @@ app.get("/owner/equipment", verifyInternalRequest, async (req, res) => {
     });
   }
 });
-
 
 // ===============================
 // ADMIN EQUIPMENT ROUTES
