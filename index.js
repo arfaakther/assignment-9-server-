@@ -47,9 +47,9 @@ await bookings.createIndex({
 });
 
 // Verify requests coming from our Next.js server
+
 const verifyInternalRequest = (req, res, next) => {
   const secret = req.headers["x-internal-secret"];
-  const userId = req.headers["x-user-id"];
 
   if (
     !process.env.INTERNAL_API_SECRET ||
@@ -60,9 +60,18 @@ const verifyInternalRequest = (req, res, next) => {
     });
   }
 
-  if (!userId) {
+  const userId = req.headers["x-user-id"];
+  const userRole = req.headers["x-user-role"];
+
+  if (!userId || !userRole) {
     return res.status(401).send({
       message: "User authentication required.",
+    });
+  }
+
+  if (!["user", "owner", "admin"].includes(userRole)) {
+    return res.status(403).send({
+      message: "Invalid user role.",
     });
   }
 
@@ -70,10 +79,39 @@ const verifyInternalRequest = (req, res, next) => {
     id: userId,
     email: req.headers["x-user-email"] || "",
     name: req.headers["x-user-name"] || "",
+    role: userRole,
   };
 
   next();
 };
+
+const verifyUser = (req, res, next) => {
+  if (req.user.role !== "user") {
+    return res.status(403).send({
+      message: "Customer access only.",
+    });
+  }
+  next();
+};
+
+const verifyOwner = (req, res, next) => {
+  if (req.user.role !== "owner") {
+    return res.status(403).send({
+      message: "Owner access only.",
+    });
+  }
+  next();
+};
+
+const verifyAdmin = (req, res, next) => {
+  if (req.user.role !== "admin") {
+    return res.status(403).send({
+      message: "Admin access only.",
+    });
+  }
+  next();
+};
+
 
 // Home
 app.get("/", (req, res) => {
@@ -81,7 +119,7 @@ app.get("/", (req, res) => {
 });
 
 // Get all users
-app.get("/users", async (req, res) => {
+app.get("/users", verifyInternalRequest, verifyAdmin, async (req, res) => {
   try {
     const result = await users.find({}).toArray();
     res.send(result);
@@ -91,14 +129,14 @@ app.get("/users", async (req, res) => {
 });
 
 // Add new equipment
-app.post("/equipments", verifyInternalRequest, async (req, res) => {
+
+// Add new equipment (Owner only)
+app.post("/equipments", verifyInternalRequest, verifyOwner, async (req, res) => {
   try {
     const equipment = {
       ...req.body,
-
       ownerId: req.user.id,
       ownerName: req.user.name,
-
       status: "pending",
       createdAt: new Date(),
     };
@@ -117,6 +155,7 @@ app.post("/equipments", verifyInternalRequest, async (req, res) => {
     });
   }
 });
+
 
 // Get approved equipment with search, filters and sorting
 app.get("/equipments", async (req, res) => {
@@ -229,13 +268,14 @@ app.get("/equipments/:id", async (req, res) => {
 // ===============================
 
 // Add equipment to favorites
-app.post("/favorites", async (req, res) => {
+app.post("/favorites", verifyInternalRequest, verifyUser, async (req, res) => {
   try {
-    const { userId, equipmentId } = req.body;
+    const userId = req.user.id;
+    const { equipmentId } = req.body;
 
-    if (!userId || !equipmentId) {
+    if (!equipmentId) {
       return res.status(400).send({
-        message: "User ID and equipment ID are required.",
+        message: "Equipment ID is required.",
       });
     }
 
@@ -245,7 +285,6 @@ app.post("/favorites", async (req, res) => {
       });
     }
 
-    // Check whether equipment exists and is approved
     const equipment = await equipments.findOne({
       _id: new ObjectId(equipmentId),
       status: "approved",
@@ -257,7 +296,6 @@ app.post("/favorites", async (req, res) => {
       });
     }
 
-    // Check whether it is already a favorite
     const existingFavorite = await favorites.findOne({
       userId,
       equipmentId,
@@ -286,16 +324,18 @@ app.post("/favorites", async (req, res) => {
       });
     }
 
+    console.error("Add favorite error:", error);
+
     res.status(500).send({
       message: "Failed to add favorite.",
     });
   }
 });
 
-// Get a user's favorite equipment
-app.get("/favorites/:userId", async (req, res) => {
+// Get favorite equipment
+app.get("/favorites", verifyInternalRequest, verifyUser, async (req, res) => {
   try {
-    const { userId } = req.params;
+    const userId = req.user.id;
 
     const userFavorites = await favorites
       .find({ userId })
@@ -313,7 +353,6 @@ app.get("/favorites/:userId", async (req, res) => {
       })
       .toArray();
 
-    // Include favorite document ID for removing favorites
     const result = favoriteEquipment.map((equipment) => {
       const favorite = userFavorites.find(
         (item) => item.equipmentId === equipment._id.toString()
@@ -327,6 +366,8 @@ app.get("/favorites/:userId", async (req, res) => {
 
     res.send(result);
   } catch (error) {
+    console.error("Fetch favorites error:", error);
+
     res.status(500).send({
       message: "Failed to fetch favorites.",
     });
@@ -334,20 +375,14 @@ app.get("/favorites/:userId", async (req, res) => {
 });
 
 // Remove equipment from favorites
-app.delete("/favorites/:id", async (req, res) => {
+app.delete("/favorites/:id", verifyInternalRequest, verifyUser, async (req, res) => {
   try {
     const { id } = req.params;
-    const { userId } = req.body;
+    const userId = req.user.id;
 
     if (!ObjectId.isValid(id)) {
       return res.status(400).send({
         message: "Invalid favorite ID.",
-      });
-    }
-
-    if (!userId) {
-      return res.status(400).send({
-        message: "User ID is required.",
       });
     }
 
@@ -366,18 +401,21 @@ app.delete("/favorites/:id", async (req, res) => {
       message: "Removed from favorites successfully.",
     });
   } catch (error) {
+    console.error("Remove favorite error:", error);
+
     res.status(500).send({
       message: "Failed to remove favorite.",
     });
   }
 });
 
+
 // ===============================
 // BOOKING ROUTES
 // ===============================
 
 // Create a booking
-app.post("/bookings", verifyInternalRequest, async (req, res) => {
+app.post("/bookings", verifyInternalRequest, verifyUser, async (req, res) => {
   const mongoSession = client.startSession();
   let createdBooking = null;
 
@@ -675,10 +713,7 @@ app.post("/bookings", verifyInternalRequest, async (req, res) => {
 });
 
 // Verify payment directly with Stripe (no webhook required)
-app.get(
-  "/bookings/verify-payment",
-  verifyInternalRequest,
-  async (req, res) => {
+app.get("/bookings/verify-payment", verifyInternalRequest, verifyUser, async (req, res) => {
     try {
       const { session_id } = req.query;
 
@@ -773,7 +808,7 @@ app.get(
 );
 
 // Get the logged-in customer's bookings
-app.get("/bookings/my-bookings", verifyInternalRequest, async (req, res) => {
+app.get("/bookings/my-bookings", verifyInternalRequest, verifyUser, async (req, res) => {
   try {
     const result = await bookings
       .find({ userId: req.user.id })
@@ -795,7 +830,7 @@ app.get("/bookings/my-bookings", verifyInternalRequest, async (req, res) => {
 // ===============================
 
 // Get bookings for the logged-in equipment owner
-app.get("/owner/rentals", verifyInternalRequest, async (req, res) => {
+app.get("/owner/rentals", verifyInternalRequest, verifyOwner, async (req, res) => {
   try {
     const result = await bookings
       .find({ ownerId: req.user.id })
@@ -828,7 +863,7 @@ app.get("/owner/rentals", verifyInternalRequest, async (req, res) => {
 });
 
 // Owner confirms or rejects a booking
-app.patch("/owner/rentals/:id", verifyInternalRequest, async (req, res) => {
+app.patch("/owner/rentals/:id", verifyInternalRequest, verifyOwner, async (req, res) => {
   try {
     const { id } = req.params;
     const { status } = req.body;
@@ -878,7 +913,7 @@ app.patch("/owner/rentals/:id", verifyInternalRequest, async (req, res) => {
 });
 
 // Get owner's equipment
-app.get("/owner/equipment", verifyInternalRequest, async (req, res) => {
+app.get("/owner/equipment", verifyInternalRequest, verifyOwner, async (req, res) => {
   try {
     const result = await equipments
       .find({ ownerId: req.user.id })
@@ -899,7 +934,7 @@ app.get("/owner/equipment", verifyInternalRequest, async (req, res) => {
 
 
 // Get one equipment item for the logged-in owner
-app.get("/owner/equipment/:id", verifyInternalRequest, async (req, res) => {
+app.get("/owner/equipment/:id", verifyInternalRequest, verifyOwner, async (req, res) => {
   try {
     const { id } = req.params;
 
@@ -927,7 +962,7 @@ app.get("/owner/equipment/:id", verifyInternalRequest, async (req, res) => {
 
 
 // Update equipment for the logged-in owner
-app.patch("/owner/equipment/:id", verifyInternalRequest, async (req, res) => {
+app.patch("/owner/equipment/:id", verifyInternalRequest, verifyOwner, async (req, res) => {
   try {
     const { id } = req.params;
 
@@ -1011,7 +1046,7 @@ app.patch("/owner/equipment/:id", verifyInternalRequest, async (req, res) => {
 
 
 // Delete equipment for the logged-in owner
-app.delete("/owner/equipment/:id", verifyInternalRequest, async (req, res) => {
+app.delete("/owner/equipment/:id", verifyInternalRequest, verifyOwner, async (req, res) => {
   try {
     const { id } = req.params;
 
@@ -1043,7 +1078,7 @@ app.delete("/owner/equipment/:id", verifyInternalRequest, async (req, res) => {
 // ===============================
 
 // Get all equipment for admin
-app.get("/admin/equipments", async (req, res) => {
+app.get("/admin/equipments", verifyInternalRequest, verifyAdmin, async (req, res) => {
   try {
     const result = await equipments
       .find({})
@@ -1057,7 +1092,7 @@ app.get("/admin/equipments", async (req, res) => {
 });
 
 // Update equipment or approve/reject it
-app.patch("/admin/equipments/:id", async (req, res) => {
+app.patch("/admin/equipments/:id", verifyInternalRequest, verifyAdmin, async (req, res) => {
   try {
     const { id } = req.params;
 
@@ -1126,7 +1161,7 @@ app.patch("/admin/equipments/:id", async (req, res) => {
 });
 
 // Delete equipment
-app.delete("/admin/equipments/:id", async (req, res) => {
+app.delete("/admin/equipments/:id", verifyInternalRequest, verifyAdmin, async (req, res) => {
   try {
     const { id } = req.params;
 
