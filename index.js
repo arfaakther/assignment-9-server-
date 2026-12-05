@@ -897,6 +897,147 @@ app.get("/owner/equipment", verifyInternalRequest, async (req, res) => {
   }
 });
 
+
+// Get one equipment item for the logged-in owner
+app.get("/owner/equipment/:id", verifyInternalRequest, async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).send({ message: "Invalid equipment ID." });
+    }
+
+    const equipment = await equipments.findOne({
+      _id: new ObjectId(id),
+      ownerId: req.user.id,
+    });
+
+    if (!equipment) {
+      return res.status(404).send({
+        message: "Equipment not found or you are not allowed to access it.",
+      });
+    }
+
+    res.send({ equipment });
+  } catch (error) {
+    console.error("Get owner equipment error:", error);
+    res.status(500).send({ message: "Failed to fetch equipment." });
+  }
+});
+
+
+// Update equipment for the logged-in owner
+app.patch("/owner/equipment/:id", verifyInternalRequest, async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).send({ message: "Invalid equipment ID." });
+    }
+
+    const {
+      name,
+      description,
+      category,
+      location,
+      rentalPrice,
+      rentalType,
+      availableQuantity,
+      condition,
+      brand,
+      model,
+      image,
+      terms,
+    } = req.body;
+
+    const updates = {
+      name,
+      description,
+      category,
+      location,
+      rentalPrice: Number(rentalPrice),
+      rentalType,
+      availableQuantity: Number(availableQuantity),
+      condition,
+      brand,
+      model,
+      image,
+      terms,
+      updatedAt: new Date(),
+    };
+
+    // Remove fields that were not provided
+    Object.keys(updates).forEach((key) => {
+      if (updates[key] === undefined) {
+        delete updates[key];
+      }
+    });
+
+    if (
+      updates.rentalPrice !== undefined &&
+      (!Number.isFinite(updates.rentalPrice) || updates.rentalPrice <= 0)
+    ) {
+      return res.status(400).send({ message: "Invalid rental price." });
+    }
+
+    if (
+      updates.availableQuantity !== undefined &&
+      (!Number.isInteger(updates.availableQuantity) ||
+        updates.availableQuantity < 1)
+    ) {
+      return res.status(400).send({ message: "Invalid available quantity." });
+    }
+
+    const result = await equipments.updateOne(
+      {
+        _id: new ObjectId(id),
+        ownerId: req.user.id,
+      },
+      { $set: updates }
+    );
+
+    if (result.matchedCount === 0) {
+      return res.status(404).send({
+        message: "Equipment not found or you are not allowed to update it.",
+      });
+    }
+
+    res.send({ message: "Equipment updated successfully." });
+  } catch (error) {
+    console.error("Update owner equipment error:", error);
+    res.status(500).send({ message: "Failed to update equipment." });
+  }
+});
+
+
+// Delete equipment for the logged-in owner
+app.delete("/owner/equipment/:id", verifyInternalRequest, async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).send({ message: "Invalid equipment ID." });
+    }
+
+    const result = await equipments.deleteOne({
+      _id: new ObjectId(id),
+      ownerId: req.user.id,
+    });
+
+    if (result.deletedCount === 0) {
+      return res.status(404).send({
+        message: "Equipment not found or you are not allowed to delete it.",
+      });
+    }
+
+    res.send({ message: "Equipment deleted successfully." });
+  } catch (error) {
+    console.error("Delete owner equipment error:", error);
+    res.status(500).send({ message: "Failed to delete equipment." });
+  }
+});
+
+
 // ===============================
 // ADMIN EQUIPMENT ROUTES
 // ===============================
